@@ -5015,8 +5015,13 @@ void ExecResolve(uint32_t device, uint32_t flags, uint32_t source_rect, uint32_t
 }
 
 // Holds each Swap to the frame_rate_limit, like the 360's presentation
-// interval holds PGR4 to 30 fps. A late frame moves the schedule instead of
-// letting the next ones catch up in a burst.
+// interval holds PGR4 to 30 fps. A frame later than kPaceTolerance moves the
+// schedule to start from now, so the frame after it gets a full period
+// instead of a short catch-up one (a 26 ms frame used to be followed by a
+// 7 ms one at 60 fps). Small lateness keeps the schedule so the average rate
+// does not drift.
+constexpr auto kPaceTolerance = std::chrono::microseconds(1500);
+
 static void PaceFrame() {
   using Clock = std::chrono::steady_clock;
   static Clock::time_point next;
@@ -5032,7 +5037,7 @@ static void PaceFrame() {
   }
   const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / limit));
   auto now = Clock::now();
-  if (next == Clock::time_point{} || now - next > period) {
+  if (next == Clock::time_point{} || now - next > kPaceTolerance) {
     next = now;
   }
   // Sleep to within a millisecond of the deadline, then spin the rest.
@@ -5173,6 +5178,61 @@ static const uint16_t *ReadGammaRamp(uint32_t device) {
   return ramp.data();
 }
 
+// Debug trigger files (hide.tex, skip.ps, dump.now, render_thread.mode) are
+// read by PollDebugFiles on its own thread every 100 ms. They used to be
+// opened on every Swap, on the game and render threads, where a failed open
+// can take milliseconds (Defender scanning, Proton's path lookup) and showed
+// up as random frame time spikes.
+static std::atomic<uint32_t> g_debug_hide_texture{0};
+static std::atomic<uint64_t> g_debug_skip_ps{0};
+static std::atomic<int> g_debug_dump_request{0}; // frames to dump, 0: none
+static std::atomic<int> g_debug_thread_mode{0};   // render_thread.mode
+
+static void PollDebugFiles() {
+  for (;;) {
+    unsigned base = 0;
+    if (std::FILE *f = std::fopen("hide.tex", "rb")) {
+      if (std::fscanf(f, "%x", &base) != 1) {
+        base = 0;
+      }
+      std::fclose(f);
+    }
+    g_debug_hide_texture.store(base, std::memory_order_relaxed);
+
+    unsigned long long key = 0;
+    if (std::FILE *f = std::fopen("skip.ps", "rb")) {
+      if (std::fscanf(f, "%llx", &key) != 1) {
+        key = 0;
+      }
+      std::fclose(f);
+    }
+    g_debug_skip_ps.store(key, std::memory_order_relaxed);
+
+    // dump.now may hold a frame count; two frames by default since some
+    // effects (the rear-view mirror) alternate.
+    if (std::FILE *f = std::fopen("dump.now", "rb")) {
+      int frames = 2;
+      if (std::fscanf(f, "%d", &frames) != 1 || frames < 1) {
+        frames = 2;
+      }
+      std::fclose(f);
+      std::remove("dump.now");
+      g_debug_dump_request.store(frames, std::memory_order_relaxed);
+    }
+
+    int mode = 0;
+    if (std::FILE *f = std::fopen("render_thread.mode", "rb")) {
+      if (std::fscanf(f, "%d", &mode) != 1) {
+        mode = 0;
+      }
+      std::fclose(f);
+    }
+    g_debug_thread_mode.store(mode, std::memory_order_relaxed);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
+
 void ExecSwap(uint32_t device, uint32_t front_buffer) {
   auto &s = state();
   g_profile = REXCVAR_GET(renderer_profile);
@@ -5198,7 +5258,10 @@ void ExecSwap(uint32_t device, uint32_t front_buffer) {
                   s.textures.size(), s.sets.size(), st.indexed_ns * 1e-6 / 600.0, st.indexed_draws / 600,
                   st.new_stream_sets / 600);
     }
-    // Memory: what each cache holds, to find what grows.
+    // Memory: what each cache holds, to find what grows. Only with
+    // renderer_profile: walking every cache under the pool lock every 600
+    // frames was a periodic hitch (every 10 s at 60 fps).
+    if (g_profile) {
     uint64_t buffer_bytes = 0, texture_bytes = 0, pool_bytes = 0;
     size_t pooled = 0;
     for (const auto &[key, b] : s.buffers) {
@@ -5222,6 +5285,7 @@ void ExecSwap(uint32_t device, uint32_t front_buffer) {
                 pmc.PrivateUsage >> 20, s.buffers.size(), buffer_bytes >> 20, pooled, pool_bytes >> 20,
                 s.textures.size(), texture_bytes >> 20, s.resolved.size(), s.render_targets.size(),
                 s.framebuffers.size(), s.pipelines.size(), s.sets.size(), s.stream_sets.size());
+    }
     g_stream_stats = {};
   }
   Video::PresentSource source;
@@ -5267,26 +5331,9 @@ void ExecSwap(uint32_t device, uint32_t front_buffer) {
     }
   }
   s.dumping = false;
-  // Debug: hide.tex (a hex texture base address) binds a placeholder in its
-  // place, read every frame so textures can be compared live.
-  s.hide_texture = 0;
-  if (std::FILE *f = std::fopen("hide.tex", "rb")) {
-    unsigned base = 0;
-    if (std::fscanf(f, "%x", &base) == 1) {
-      s.hide_texture = base;
-    }
-    std::fclose(f);
-  }
-  // Debug: skip.ps (a hex pixel shader key, as dumps print it) skips every
-  // draw using that shader, to find which draws a part of the scene is.
-  s.skip_ps = 0;
-  if (std::FILE *f = std::fopen("skip.ps", "rb")) {
-    unsigned long long key = 0;
-    if (std::fscanf(f, "%llx", &key) == 1) {
-      s.skip_ps = key;
-    }
-    std::fclose(f);
-  }
+  // Debug: hide.tex and skip.ps, as PollDebugFiles last read them.
+  s.hide_texture = g_debug_hide_texture.load(std::memory_order_relaxed);
+  s.skip_ps = g_debug_skip_ps.load(std::memory_order_relaxed);
   // --dump_after=<seconds>: dump one frame that long after the first one, for
   // machines where creating dump.now is awkward (Steam Deck).
   static const auto start = std::chrono::steady_clock::now();
@@ -5300,15 +5347,8 @@ void ExecSwap(uint32_t device, uint32_t front_buffer) {
   // Two frames in a row: some effects (the rear-view mirror) alternate.
   // dump.now may hold a frame count instead, to catch an intermittent frame.
   static int dump_frames_left = 0;
-  if (std::FILE *f = std::fopen("dump.now", "rb"); f || timed) {
-    int frames = 2;
-    if (f) {
-      if (std::fscanf(f, "%d", &frames) != 1 || frames < 1) {
-        frames = 2;
-      }
-      std::fclose(f);
-      std::remove("dump.now");
-    }
+  if (const int requested = g_debug_dump_request.exchange(0, std::memory_order_relaxed); requested > 0 || timed) {
+    const int frames = requested > 0 ? requested : 2;
     dump_frames_left = std::min(frames, 64);
     s.dump_seq = 0;
     if (g_pgr4_title.load(std::memory_order_relaxed)) {
@@ -5606,13 +5646,7 @@ bool Threaded() {
 void SyncLocked(RenderQueue &q);
 
 void ReadThreadMode() {
-  int mode = 0;
-  if (std::FILE *f = std::fopen("render_thread.mode", "rb")) {
-    if (std::fscanf(f, "%d", &mode) != 1) {
-      mode = 0;
-    }
-    std::fclose(f);
-  }
+  const int mode = g_debug_thread_mode.load(std::memory_order_relaxed); // PollDebugFiles
   if (mode != g_thread_mode.load(std::memory_order_relaxed)) {
     // With render_ahead a frame may still be recording: finish it first.
     if (REXCVAR_GET(render_thread)) {
@@ -6057,6 +6091,7 @@ void WatchForStackDump() {
 void Renderer::Swap(uint32_t device, uint32_t front_buffer) {
   static const bool watching = [] {
     std::thread(WatchForStackDump).detach();
+    std::thread(PollDebugFiles).detach();
     return true;
   }();
   (void)watching;

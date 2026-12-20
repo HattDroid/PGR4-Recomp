@@ -140,6 +140,13 @@ struct VideoState {
   uint64_t gpu_wait_ns = 0;
   std::atomic<uint64_t> gpu_wait_total_ns{0}; // never reset (Video::GpuWaitTotal)
   uint64_t present_ns = 0;
+  // Present-to-present intervals since the last report: what frame pacing
+  // looks like on screen. A wide spread or many long frames means stutter
+  // even when the average fps looks right.
+  std::chrono::steady_clock::time_point last_present{};
+  double interval_sum_ms = 0.0, interval_sq_sum_ms = 0.0, interval_max_ms = 0.0;
+  double interval_min_ms = 1e9;
+  uint32_t interval_count = 0;
   std::chrono::steady_clock::time_point report_start = std::chrono::steady_clock::now();
   std::mutex mutex;
   bool ready = false;
@@ -1095,6 +1102,18 @@ void Video::Present(const PresentSource &source) {
   s.present_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - present_t0)
                                .count());
+  {
+    const auto presented = std::chrono::steady_clock::now();
+    if (s.last_present != std::chrono::steady_clock::time_point{}) {
+      const double ms = std::chrono::duration<double, std::milli>(presented - s.last_present).count();
+      s.interval_sum_ms += ms;
+      s.interval_sq_sum_ms += ms * ms;
+      s.interval_max_ms = std::max(s.interval_max_ms, ms);
+      s.interval_min_ms = std::min(s.interval_min_ms, ms);
+      ++s.interval_count;
+    }
+    s.last_present = presented;
+  }
   DrainDebugMessages(s);
   if (REXCVAR_GET(gpu_sync)) {
     WaitAllFrames(s);
@@ -1119,6 +1138,15 @@ void Video::Present(const PresentSource &source) {
                 "guest/other {:.1f}, {:.0f} draws/frame",
                 1000.0 / frame, frame, renderer, gpu, present, frame - renderer - gpu - present,
                 s.renderer_draws.exchange(0) * per);
+    if (s.interval_count) {
+      const double mean = s.interval_sum_ms / s.interval_count;
+      const double var = std::max(0.0, s.interval_sq_sum_ms / s.interval_count - mean * mean);
+      REXGPU_INFO("PGR4 D3D12: present interval ms: mean {:.2f}, stddev {:.2f}, min {:.2f}, max {:.2f}", mean,
+                  std::sqrt(var), s.interval_min_ms, s.interval_max_ms);
+    }
+    s.interval_sum_ms = s.interval_sq_sum_ms = s.interval_max_ms = 0.0;
+    s.interval_min_ms = 1e9;
+    s.interval_count = 0;
     s.gpu_wait_ns = 0;
     s.present_ns = 0;
     s.report_start = now;
