@@ -5025,8 +5025,18 @@ constexpr auto kPaceTolerance = std::chrono::microseconds(1500);
 static void PaceFrame() {
   using Clock = std::chrono::steady_clock;
   static Clock::time_point next;
-  static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                               TIMER_ALL_ACCESS);
+  // High resolution timers need Windows 10 1803+. Without one, a plain timer
+  // (or Sleep) only wakes on the system tick, 15.6 ms by default, which
+  // breaks a 60 fps limit: raise the tick to 1 ms for that case.
+  static HANDLE timer = [] {
+    HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!t) {
+      timeBeginPeriod(1);
+      t = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+      REXGPU_INFO("PGR4 D3D12: no high resolution timer, frame pacing uses a 1 ms system tick");
+    }
+    return t;
+  }();
   int32_t limit = REXCVAR_GET(frame_rate_limit);
   if (pgr4::WalkCameraActive() && (limit <= 0 || limit > 30)) {
     limit = 30;
@@ -5581,6 +5591,11 @@ void SampleRenderThread(HANDLE thread, ULONG_PTR stack_low, ULONG_PTR stack_high
 
 void RenderThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"PGR4 render");
+  // This thread records and presents every frame and the game thread waits
+  // on it at Swap: when it loses its core to a background task (texture
+  // workers, audio, other programs) the frame lands late. Above normal keeps
+  // it ahead of those without starving the guest threads.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   t_timed_by_batch = true;
   if (REXCVAR_GET(profile_render_thread)) {
     HANDLE self = nullptr;
