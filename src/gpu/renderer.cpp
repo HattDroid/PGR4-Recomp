@@ -98,6 +98,13 @@ namespace pgr4 {
 bool WalkCameraActive(); // walk_camera_pace.cpp
 } // namespace pgr4
 
+REXCVAR_DEFINE_BOOL(memory_report, false, "PGR4",
+                    "Log what each renderer cache holds every 600 frames, to find what grows (walks every cache: "
+                    "a small hitch each time)");
+REXCVAR_DEFINE_BOOL(pipeline_cache, false, "PGR4",
+                    "Experimental: record the pipelines built to pipeline_cache.bin and build them again at the "
+                    "next boot on two background threads, so first-use pipeline compiles stop stuttering");
+
 REXCVAR_DEFINE_INT32(frame_rate_limit, 60, "PGR4",
                      "Frames per second the game may run at (0: unlimited; the 360 runs PGR4 at 30)");
 REXCVAR_DEFINE_INT32(internal_resolution, 720, "PGR4",
@@ -2619,7 +2626,7 @@ plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, con
   if (!pipeline) {
     REXGPU_WARN("PGR4 D3D12: pipeline creation failed (vs {:016X} ps {:016X} rt {} depth {})",
                 key.vs, key.ps, key.rt_count, key.depth_format);
-  } else if (!REXCVAR_GET(debug_solid_ps) && !REXCVAR_GET(debug_no_blend)) {
+  } else if (REXCVAR_GET(pipeline_cache) && !REXCVAR_GET(debug_solid_ps) && !REXCVAR_GET(debug_no_blend)) {
     RecordPipeline(key, input);
   }
   return s.pipelines.emplace(hash, std::move(pipeline)).first->second.get();
@@ -2634,10 +2641,18 @@ plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, con
 // now recorded (key and input layout), and at boot the recorded ones are
 // built again on two low priority threads while the game loads, so draws
 // find them ready. Shaders come from the shader cache by key, as for draws.
-// Delete the file to start over; a bad or old file is ignored.
+// Off unless the pipeline_cache option is set. Delete the file to start
+// over; a bad file, or one written by another build, is ignored.
+//
+// The file holds input layouts and keys as this build makes them. A build
+// that changed how either is made would load stale records and draw with
+// the wrong vertex layouts, so the file is stamped with this file's compile
+// time: PipelineKey, InputBindingFor and FillPipelineDesc all live here, so
+// any change to them rebuilds this file and gives a new stamp.
 
 constexpr char kPipelineCacheMagic[8] = {'P', 'G', 'R', '4', 'P', 'S', 'O', '1'};
-constexpr uint32_t kPipelineCacheVersion = 1;
+constexpr uint32_t kPipelineCacheVersion = 2;
+constexpr char kPipelineCacheBuild[32] = __DATE__ " " __TIME__ " " "PSO";
 constexpr uint32_t kPipelineCacheMaxRecords = 32768;
 constexpr uint32_t kPipelineCacheMaxElements = 32;
 
@@ -2695,6 +2710,7 @@ void PipelineCacheWriter() {
       if (fresh) {
         std::fwrite(kPipelineCacheMagic, 1, sizeof(kPipelineCacheMagic), file);
         std::fwrite(&kPipelineCacheVersion, sizeof(kPipelineCacheVersion), 1, file);
+        std::fwrite(kPipelineCacheBuild, 1, sizeof(kPipelineCacheBuild), file);
       }
       std::fwrite(out.data(), 1, out.size(), file);
       std::fclose(file);
@@ -2756,10 +2772,17 @@ std::vector<PipelineRecord> LoadPipelineRecords() {
   }
   char magic[8] = {};
   uint32_t version = 0;
+  char build[sizeof(kPipelineCacheBuild)] = {};
   if (std::fread(magic, 1, 8, file) != 8 || std::memcmp(magic, kPipelineCacheMagic, 8) != 0 ||
-      std::fread(&version, 4, 1, file) != 1 || version != kPipelineCacheVersion) {
+      std::fread(&version, 4, 1, file) != 1 || version != kPipelineCacheVersion ||
+      std::fread(build, 1, sizeof(build), file) != sizeof(build) ||
+      std::memcmp(build, kPipelineCacheBuild, sizeof(build)) != 0) {
     std::fclose(file);
-    REXGPU_WARN("PGR4 D3D12: pipeline_cache.bin is from another version, ignored (delete it to rebuild)");
+    // Written by another build: start a new file, so this build's pipelines
+    // are not appended after the old records.
+    std::error_code ec;
+    std::filesystem::remove(PipelineCachePath(), ec);
+    REXGPU_INFO("PGR4 D3D12: pipeline_cache.bin is from another build, starting a new one");
     return records;
   }
   auto &f = pipeline_cache_file();
@@ -4904,8 +4927,8 @@ void Renderer::OnShaderCreated(uint32_t shader_object, uint32_t container, bool 
     }
     RegisterShader(s, shader_object, container, pixel);
   }
-  if (!cache_loaded.exchange(true, std::memory_order_acq_rel) && !REXCVAR_GET(debug_solid_ps) &&
-      !REXCVAR_GET(debug_no_blend)) {
+  if (!cache_loaded.exchange(true, std::memory_order_acq_rel) && REXCVAR_GET(pipeline_cache) &&
+      !REXCVAR_GET(debug_solid_ps) && !REXCVAR_GET(debug_no_blend)) {
     std::thread(PrecompilePipelines).detach(); // pipeline_cache.bin, see there
   }
   NoteCaptureRegs(shader_object, container);
@@ -5326,7 +5349,7 @@ void ExecResolve(uint32_t device, uint32_t flags, uint32_t source_rect, uint32_t
   }
 }
 
-// Holds each present to the frame_rate_limit, like the 360's presentation
+// Holds each Swap to the frame_rate_limit, like the 360's presentation
 // interval holds PGR4 to 30 fps. A frame later than kPaceTolerance moves the
 // schedule to start from now, so the frame after it gets a full period
 // instead of a short catch-up one (a 26 ms frame used to be followed by a
@@ -5580,10 +5603,10 @@ void ExecSwap(uint32_t device, uint32_t front_buffer) {
                   s.textures.size(), s.sets.size(), st.indexed_ns * 1e-6 / 600.0, st.indexed_draws / 600,
                   st.new_stream_sets / 600);
     }
-    // Memory: what each cache holds, to find what grows. Only with
-    // renderer_profile: walking every cache under the pool lock every 600
-    // frames was a periodic hitch (every 10 s at 60 fps).
-    if (g_profile) {
+    // Memory: what each cache holds, to find what grows. Behind the
+    // memory_report option: walking every cache under the pool lock every
+    // 600 frames is a periodic hitch (every 10 s at 60 fps).
+    if (REXCVAR_GET(memory_report)) {
     uint64_t buffer_bytes = 0, texture_bytes = 0, pool_bytes = 0;
     size_t pooled = 0;
     for (const auto &[key, b] : s.buffers) {
@@ -5911,11 +5934,6 @@ void SampleRenderThread(HANDLE thread, ULONG_PTR stack_low, ULONG_PTR stack_high
 
 void RenderThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"PGR4 render");
-  // This thread records and presents every frame and the game thread waits
-  // on it at Swap: when it loses its core to a background task (texture
-  // workers, audio, other programs) the frame lands late. Above normal keeps
-  // it ahead of those without starving the guest threads.
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   t_timed_by_batch = true;
   if (REXCVAR_GET(profile_render_thread)) {
     HANDLE self = nullptr;
@@ -6469,7 +6487,6 @@ void Renderer::Swap(uint32_t device, uint32_t front_buffer) {
   static const bool watching = [] {
     std::thread(WatchForStackDump).detach();
     std::thread(PollDebugFiles).detach();
-    Video::SetPacer(&PaceFrame);
     return true;
   }();
   (void)watching;
@@ -6479,9 +6496,7 @@ void Renderer::Swap(uint32_t device, uint32_t front_buffer) {
   if (pgr4) {
     ApplyTweaks();
   }
-  // The frame limit is applied at present (Video::SetPacer, render thread):
-  // pacing here, before the frame was recorded, let the recording time
-  // decide when each frame reached the screen.
+  PaceFrame();
   if (pgr4) {
     StoreFrameTime();
   }
