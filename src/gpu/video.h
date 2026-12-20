@@ -114,6 +114,10 @@ public:
   // Called right before each submission: upload memory filled by other
   // threads (texture conversion workers) must be complete by then.
   static void SetBeforeSubmit(void (*fn)());
+  // Frame limiter, called once per Present: after the frame's commands are
+  // submitted (the GPU works while it waits) and right before the swapchain
+  // present, so the wait sets when frames reach the screen.
+  static void SetPacer(void (*fn)());
   // Records the shaders of the draw about to be recorded (GPU crash reports).
   // A guest draw about to be recorded (crash reports), and its end.
   struct DrawNote {

@@ -111,6 +111,7 @@ struct VideoState {
 
   Video::OverlayDrawHook overlay_hook;
   void (*before_submit)() = nullptr;
+  std::atomic<void (*)()> pacer{nullptr}; // Video::SetPacer
 
   // Front buffer blit: set 0 one texture (t0 space0), set 1 one sampler
   // (s0 space1), fxc shaders so every D3D12 GPU can run it.
@@ -896,6 +897,8 @@ void Video::ParkErased(std::shared_ptr<void> object) {
 
 void Video::SetBeforeSubmit(void (*fn)()) { state().before_submit = fn; }
 
+void Video::SetPacer(void (*fn)()) { state().pacer.store(fn, std::memory_order_release); }
+
 void Video::SetOverlayDrawHook(OverlayDrawHook hook) {
   auto &s = state();
   std::lock_guard lock(s.mutex);
@@ -1030,6 +1033,22 @@ void Video::Present(const PresentSource &source) {
   if (!s.ready) {
     return;
   }
+  // The pacer runs once per frame: right before present on the normal path,
+  // else when Present returns (minimised, resizing, no swapchain), so those
+  // frames are limited too instead of spinning.
+  struct Pace {
+    VideoState &s;
+    bool done = false;
+    void operator()() {
+      if (!done) {
+        done = true;
+        if (auto fn = s.pacer.load(std::memory_order_acquire)) {
+          fn();
+        }
+      }
+    }
+    ~Pace() { (*this)(); }
+  } pace{s};
   plume::RenderCommandList *list = OpenListLocked(s);
   auto &slot = s.slots[s.frame];
 
@@ -1095,6 +1114,7 @@ void Video::Present(const PresentSource &source) {
   }
   s.queue->executeCommandLists(lists, 1, waits, 1, signals, 1, slot.fence.get());
   slot.submitted = true;
+  pace();
   const auto present_t0 = std::chrono::steady_clock::now();
   if (!s.swap_chain->present(image, signals, 1)) {
     REXGPU_WARN("PGR4 D3D12: present failed");

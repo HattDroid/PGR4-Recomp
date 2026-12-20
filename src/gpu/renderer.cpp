@@ -2504,24 +2504,17 @@ struct PipelineKey {
   float depth_bias_slope = 0; // PA_SU_POLY_OFFSET_FRONT_SCALE when enabled
 };
 
-plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, const HostShader *vs,
-                                   const HostShader *ps, const InputBinding &input) {
-  const uint64_t hash = XXH3_64bits(&key, sizeof(key));
-  auto it = s.pipelines.find(hash);
-  if (it != s.pipelines.end()) {
-    return it->second.get();
-  }
-  plume::RenderGraphicsPipelineDesc pd;
+void RecordPipeline(const PipelineKey &key, const InputBinding &input);
+
+// Everything a pipeline is built from but its shaders: shared by draws
+// (PipelineFor) and the pipeline precompiler, so both build the same thing
+// for a key. slots is storage pd points into.
+void FillPipelineDesc(RendererState &s, const PipelineKey &key, const plume::RenderShader *vs_shader,
+                      const plume::RenderShader *ps_shader, const InputBinding &input,
+                      plume::RenderGraphicsPipelineDesc &pd, plume::RenderInputSlot (&slots)[kNullStream + 1]) {
   pd.pipelineLayout = s.layout.get();
-  pd.vertexShader = vs->shader.get();
-  pd.pixelShader = ps ? ps->shader.get() : nullptr;
-  if (REXCVAR_GET(debug_solid_ps)) {
-    if (!s.solid_ps) {
-      s.solid_ps = s.device->createShader(g_solid_ps_dxbc, sizeof(g_solid_ps_dxbc), "main",
-                                          plume::RenderShaderFormat::DXBC);
-    }
-    pd.pixelShader = s.solid_ps.get();
-  }
+  pd.vertexShader = vs_shader;
+  pd.pixelShader = ps_shader;
   pd.primitiveTopology = HostTopology(Topology(key.topology));
 
   const uint32_t mode = key.mode_control;
@@ -2588,7 +2581,6 @@ plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, con
     pd.renderTargetBlend[i] = bd;
   }
 
-  plume::RenderInputSlot slots[kNullStream + 1];
   uint32_t slot_count = 0;
   for (uint32_t i = 0; i <= kNullStream; ++i) {
     if ((input.stream_mask >> i) & 1 || i == kNullStream) {
@@ -2599,6 +2591,26 @@ plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, con
   pd.inputSlotsCount = slot_count;
   pd.inputElements = input.elements.data();
   pd.inputElementsCount = uint32_t(input.elements.size());
+}
+
+plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, const HostShader *vs,
+                                   const HostShader *ps, const InputBinding &input) {
+  const uint64_t hash = XXH3_64bits(&key, sizeof(key));
+  auto it = s.pipelines.find(hash);
+  if (it != s.pipelines.end()) {
+    return it->second.get();
+  }
+  const plume::RenderShader *ps_shader = ps ? ps->shader.get() : nullptr;
+  if (REXCVAR_GET(debug_solid_ps)) {
+    if (!s.solid_ps) {
+      s.solid_ps = s.device->createShader(g_solid_ps_dxbc, sizeof(g_solid_ps_dxbc), "main",
+                                          plume::RenderShaderFormat::DXBC);
+    }
+    ps_shader = s.solid_ps.get();
+  }
+  plume::RenderGraphicsPipelineDesc pd;
+  plume::RenderInputSlot slots[kNullStream + 1];
+  FillPipelineDesc(s, key, vs->shader.get(), ps_shader, input, pd, slots);
 
   auto pipeline = s.device->createGraphicsPipeline(pd);
   if (pipeline && !static_cast<plume::D3D12GraphicsPipeline *>(pipeline.get())->d3d) {
@@ -2607,8 +2619,266 @@ plume::RenderPipeline *PipelineFor(RendererState &s, const PipelineKey &key, con
   if (!pipeline) {
     REXGPU_WARN("PGR4 D3D12: pipeline creation failed (vs {:016X} ps {:016X} rt {} depth {})",
                 key.vs, key.ps, key.rt_count, key.depth_format);
+  } else if (!REXCVAR_GET(debug_solid_ps) && !REXCVAR_GET(debug_no_blend)) {
+    RecordPipeline(key, input);
   }
   return s.pipelines.emplace(hash, std::move(pipeline)).first->second.get();
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline cache (pipeline_cache.bin beside the exe)
+//
+// D3D12 compiles a pipeline the first time a draw needs it, in the middle of
+// the frame, for tens of milliseconds: every new car, track, effect or menu
+// stuttered the first time it appeared, every session. Each pipeline built is
+// now recorded (key and input layout), and at boot the recorded ones are
+// built again on two low priority threads while the game loads, so draws
+// find them ready. Shaders come from the shader cache by key, as for draws.
+// Delete the file to start over; a bad or old file is ignored.
+
+constexpr char kPipelineCacheMagic[8] = {'P', 'G', 'R', '4', 'P', 'S', 'O', '1'};
+constexpr uint32_t kPipelineCacheVersion = 1;
+constexpr uint32_t kPipelineCacheMaxRecords = 32768;
+constexpr uint32_t kPipelineCacheMaxElements = 32;
+
+#pragma pack(push, 1)
+struct PipelineRecordHeader {
+  PipelineKey key;
+  uint32_t stream_mask;
+  uint32_t element_count;
+};
+struct PipelineRecordElement {
+  uint32_t usage; // index into kUsageNames
+  uint32_t semantic_index;
+  uint32_t location;
+  uint32_t format;
+  uint32_t slot;
+  uint32_t offset;
+};
+#pragma pack(pop)
+
+struct PipelineCacheFile {
+  std::mutex mutex;
+  std::vector<uint8_t> pending;          // records not yet appended to the file
+  std::unordered_set<uint64_t> recorded; // key hashes in the file or pending
+  bool started = false;
+};
+
+PipelineCacheFile &pipeline_cache_file() {
+  static PipelineCacheFile f;
+  return f;
+}
+
+std::filesystem::path PipelineCachePath() {
+  wchar_t path[MAX_PATH] = {};
+  GetModuleFileNameW(nullptr, path, MAX_PATH);
+  return std::filesystem::path(path).parent_path() / "pipeline_cache.bin";
+}
+
+// Appends pending records every 2 s, off the render thread.
+void PipelineCacheWriter() {
+  auto &f = pipeline_cache_file();
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    std::vector<uint8_t> out;
+    {
+      std::lock_guard lock(f.mutex);
+      out.swap(f.pending);
+    }
+    if (out.empty()) {
+      continue;
+    }
+    const auto path = PipelineCachePath();
+    std::error_code ec;
+    const bool fresh = !std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) == 0;
+    if (std::FILE *file = _wfopen(path.c_str(), L"ab")) {
+      if (fresh) {
+        std::fwrite(kPipelineCacheMagic, 1, sizeof(kPipelineCacheMagic), file);
+        std::fwrite(&kPipelineCacheVersion, sizeof(kPipelineCacheVersion), 1, file);
+      }
+      std::fwrite(out.data(), 1, out.size(), file);
+      std::fclose(file);
+    }
+  }
+}
+
+// Render thread, under s.mutex, after a pipeline was built for a draw.
+void RecordPipeline(const PipelineKey &key, const InputBinding &input) {
+  if (input.elements.size() > kPipelineCacheMaxElements) {
+    return;
+  }
+  PipelineRecordHeader h{};
+  h.key = key;
+  h.stream_mask = input.stream_mask;
+  h.element_count = uint32_t(input.elements.size());
+  std::vector<PipelineRecordElement> elements(h.element_count);
+  for (uint32_t i = 0; i < h.element_count; ++i) {
+    const auto &e = input.elements[i];
+    uint32_t usage = UINT32_MAX;
+    for (uint32_t u = 0; u < std::size(kUsageNames); ++u) {
+      if (e.semanticName && std::strcmp(e.semanticName, kUsageNames[u]) == 0) {
+        usage = u;
+        break;
+      }
+    }
+    if (usage == UINT32_MAX) {
+      return; // a name this format cannot store
+    }
+    elements[i] = {usage, e.semanticIndex, e.location, uint32_t(e.format), e.slotIndex, e.alignedByteOffset};
+  }
+  auto &f = pipeline_cache_file();
+  std::lock_guard lock(f.mutex);
+  if (f.recorded.size() >= kPipelineCacheMaxRecords || !f.recorded.insert(XXH3_64bits(&key, sizeof(key))).second) {
+    return;
+  }
+  const auto *hb = reinterpret_cast<const uint8_t *>(&h);
+  f.pending.insert(f.pending.end(), hb, hb + sizeof(h));
+  const auto *eb = reinterpret_cast<const uint8_t *>(elements.data());
+  f.pending.insert(f.pending.end(), eb, eb + elements.size() * sizeof(PipelineRecordElement));
+  if (!f.started) {
+    f.started = true;
+    std::thread(PipelineCacheWriter).detach();
+  }
+}
+
+struct PipelineRecord {
+  PipelineKey key;
+  InputBinding input;
+};
+
+// Reads the file; records already seen are marked recorded so they are not
+// appended again.
+std::vector<PipelineRecord> LoadPipelineRecords() {
+  std::vector<PipelineRecord> records;
+  std::FILE *file = _wfopen(PipelineCachePath().c_str(), L"rb");
+  if (!file) {
+    return records;
+  }
+  char magic[8] = {};
+  uint32_t version = 0;
+  if (std::fread(magic, 1, 8, file) != 8 || std::memcmp(magic, kPipelineCacheMagic, 8) != 0 ||
+      std::fread(&version, 4, 1, file) != 1 || version != kPipelineCacheVersion) {
+    std::fclose(file);
+    REXGPU_WARN("PGR4 D3D12: pipeline_cache.bin is from another version, ignored (delete it to rebuild)");
+    return records;
+  }
+  auto &f = pipeline_cache_file();
+  PipelineRecordHeader h;
+  while (records.size() < kPipelineCacheMaxRecords && std::fread(&h, sizeof(h), 1, file) == 1) {
+    if (h.element_count > kPipelineCacheMaxElements) {
+      break; // damaged from here on
+    }
+    PipelineRecordElement elements[kPipelineCacheMaxElements];
+    if (h.element_count && std::fread(elements, sizeof(PipelineRecordElement), h.element_count, file) != h.element_count) {
+      break;
+    }
+    PipelineRecord r;
+    r.key = h.key;
+    r.input.stream_mask = h.stream_mask;
+    bool ok = true;
+    for (uint32_t i = 0; i < h.element_count; ++i) {
+      const auto &e = elements[i];
+      if (e.usage >= std::size(kUsageNames) || e.slot > kNullStream) {
+        ok = false;
+        break;
+      }
+      r.input.elements.emplace_back(kUsageNames[e.usage], e.semantic_index, e.location,
+                                    plume::RenderFormat(e.format), e.slot, e.offset);
+    }
+    if (!ok) {
+      break;
+    }
+    std::lock_guard lock(f.mutex);
+    if (f.recorded.insert(XXH3_64bits(&r.key, sizeof(r.key))).second) {
+      records.push_back(std::move(r));
+    }
+  }
+  std::fclose(file);
+  return records;
+}
+
+// Builds the recorded pipelines into s.pipelines, in recorded order (boot
+// and menus first). Runs once, after the shader cache has loaded.
+void PrecompilePipelines() {
+  auto &s = state();
+  // The renderer's root layout is made when the guest device comes up.
+  for (int i = 0; i < 600; ++i) {
+    {
+      std::lock_guard lock(s.mutex);
+      if (s.ready && s.layout && s.device) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  plume::RenderDevice *device;
+  {
+    std::lock_guard lock(s.mutex);
+    if (!s.ready || !s.layout || !s.device) {
+      return;
+    }
+    device = s.device;
+  }
+  const std::vector<PipelineRecord> records = LoadPipelineRecords();
+  if (records.empty()) {
+    return;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  std::mutex shaders_mutex;
+  std::unordered_map<uint64_t, std::unique_ptr<plume::RenderShader>> shaders; // by shader cache key
+  auto shader = [&](uint64_t key) -> const plume::RenderShader * {
+    if (!key) {
+      return nullptr;
+    }
+    std::lock_guard lock(shaders_mutex);
+    auto &entry = shaders[key];
+    if (!entry) {
+      if (const CachedShader *cached = ShaderCache::Find(key)) {
+        entry = device->createShader(cached->dxbc, cached->dxbc_size, "main",
+                                     ShaderCache::IsDxil() ? plume::RenderShaderFormat::DXIL
+                                                           : plume::RenderShaderFormat::DXBC);
+      }
+    }
+    return entry.get();
+  };
+  std::atomic<size_t> next{0};
+  std::atomic<uint32_t> built{0};
+  auto worker = [&] {
+    SetThreadDescription(GetCurrentThread(), L"PGR4 pipeline precompile");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (size_t i = next++; i < records.size(); i = next++) {
+      const PipelineRecord &r = records[i];
+      const uint64_t hash = XXH3_64bits(&r.key, sizeof(r.key));
+      {
+        std::lock_guard lock(s.mutex);
+        if (s.pipelines.count(hash)) {
+          continue; // a draw got there first
+        }
+      }
+      const plume::RenderShader *vs = shader(r.key.vs);
+      if (!vs) {
+        continue;
+      }
+      const plume::RenderShader *ps = shader(r.key.ps);
+      plume::RenderGraphicsPipelineDesc pd;
+      plume::RenderInputSlot slots[kNullStream + 1];
+      FillPipelineDesc(s, r.key, vs, ps, r.input, pd, slots);
+      auto pipeline = device->createGraphicsPipeline(pd);
+      if (!pipeline || !static_cast<plume::D3D12GraphicsPipeline *>(pipeline.get())->d3d) {
+        continue;
+      }
+      std::lock_guard lock(s.mutex);
+      if (s.pipelines.emplace(hash, std::move(pipeline)).second) {
+        ++built;
+      }
+    }
+  };
+  std::thread a(worker), b(worker);
+  a.join();
+  b.join();
+  REXGPU_INFO("PGR4 D3D12: precompiled {} of {} cached pipelines in {:.1f} s", built.load(), records.size(),
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+  // The pipelines hold their own copy of the shader bytecode; these go.
 }
 
 // ---------------------------------------------------------------------------
@@ -4602,20 +4872,62 @@ void ExecuteDraw(RendererState &s, const DrawRequest &r) {
 
 namespace {
 void SyncRenderThread();
+bool QueueShaderRegistration(uint32_t object, uint32_t container, bool pixel);
+void NoteCaptureRegs(uint32_t object, uint32_t container);
+void ClearCaptureRegs();
 } // namespace
 
+// Shader objects are found by guest address, which the game reuses, so a
+// registration must take effect between the same two draws it did on the
+// game thread. It used to drain the render queue first (SyncRenderThread),
+// stalling the game thread every time it created a shader mid-race (track
+// streaming). Now it is queued as a render command, in order with the
+// draws, and the game thread goes on. Only the first shader, which loads
+// the shader cache and takes the device, still syncs.
 void Renderer::OnShaderCreated(uint32_t shader_object, uint32_t container, bool pixel) {
   if (!shader_object || !container) {
     return;
   }
+  // Set once the shader cache is loaded; read without s.mutex so the game
+  // thread does not wait on a draw the render thread is recording.
+  static std::atomic<bool> cache_loaded{false};
+  if (cache_loaded.load(std::memory_order_acquire) && QueueShaderRegistration(shader_object, container, pixel)) {
+    return;
+  }
   SyncRenderThread();
   auto &s = state();
-  std::lock_guard lock(s.mutex);
-  if (!s.device) {
-    s.device = Video::HostDevice();
-    ShaderCache::Load(s.device);
+  {
+    std::lock_guard lock(s.mutex);
+    if (!s.device) {
+      s.device = Video::HostDevice();
+      ShaderCache::Load(s.device);
+    }
+    RegisterShader(s, shader_object, container, pixel);
   }
-  RegisterShader(s, shader_object, container, pixel);
+  if (!cache_loaded.exchange(true, std::memory_order_acq_rel) && !REXCVAR_GET(debug_solid_ps) &&
+      !REXCVAR_GET(debug_no_blend)) {
+    std::thread(PrecompilePipelines).detach(); // pipeline_cache.bin, see there
+  }
+  NoteCaptureRegs(shader_object, container);
+}
+
+// Render thread: a queued OnShaderCreated. The container was copied when it
+// was queued, so GuestVirtual reads it as it was then.
+void ExecRegisterShader(uint32_t object, uint32_t container, bool pixel) {
+  auto &s = state();
+  std::lock_guard lock(s.mutex);
+  RegisterShader(s, object, container, pixel);
+}
+
+// The size RegisterShader reads from a shader container, or 0 when it is not
+// one (RegisterShader then drops the object).
+uint32_t ShaderContainerSize(const uint8_t *header) {
+  const uint32_t flags = LoadBE32(header);
+  const uint32_t size = LoadBE32(header + 4) + LoadBE32(header + 8);
+  if ((flags & 0xFFFFFF00u) != 0x102A1100u || !size || size > (16u << 20)) {
+    return 0;
+  }
+  return size;
 }
 
 void ExecResolve(uint32_t device, uint32_t flags, uint32_t source_rect, uint32_t dest_texture,
@@ -5014,7 +5326,7 @@ void ExecResolve(uint32_t device, uint32_t flags, uint32_t source_rect, uint32_t
   }
 }
 
-// Holds each Swap to the frame_rate_limit, like the 360's presentation
+// Holds each present to the frame_rate_limit, like the 360's presentation
 // interval holds PGR4 to 30 fps. A frame later than kPaceTolerance moves the
 // schedule to start from now, so the frame after it gets a full period
 // instead of a short catch-up one (a 26 ms frame used to be followed by a
@@ -5400,6 +5712,7 @@ enum class CommandKind : uint8_t {
   kSetTexture,
   kZPass,
   kSwap,
+  kRegisterShader,
 };
 
 struct Command {
@@ -5447,6 +5760,10 @@ struct RenderQueue {
   uint64_t last_swap = 0; // queued count once the last Swap was flushed
   bool frame_pending = false; // render_ahead: the last frame may still be recording
   bool started = false;
+  // Float constant registers each shader object's draws copy (CopyDevice),
+  // kept by the game thread as it creates shaders (producer lock), so
+  // captures never read the render thread's shader map while it changes.
+  std::unordered_map<uint32_t, uint32_t> capture_regs;
 };
 
 RenderQueue &queue() {
@@ -5501,6 +5818,9 @@ void RunCommand(const CommandBatch &b, const Command &c) {
     ExecSwap(a[0], a[1]);
     g_recorded_frame.fetch_add(1, std::memory_order_relaxed);
     g_capture_all.store(state().dumping, std::memory_order_relaxed);
+    break;
+  case CommandKind::kRegisterShader:
+    ExecRegisterShader(a[0], a[1], a[2] != 0);
     break;
   }
   t_copies = nullptr;
@@ -5768,8 +6088,8 @@ public:
         if (all) {
           return 256;
         }
-        const HostShader *shader = ShaderFor(state(), ReadU32(device + offset));
-        return shader && shader->cached ? std::max(shader->cached->constant_regs, 1u) : 256u;
+        const auto it = q_.capture_regs.find(ReadU32(device + offset));
+        return it != q_.capture_regs.end() ? it->second : 256u;
       };
       Copy(device + dev::kVsConstants, regs(dev::kVertexShader) * 16);
       Copy(device + dev::kPsConstants, regs(dev::kPixelShader) * 16);
@@ -5862,6 +6182,48 @@ void SyncRenderThread() {
   auto &q = queue();
   std::lock_guard lock(q.producer);
   SyncLocked(q);
+}
+
+// What CopyDevice copies for a shader's draws: the float constant registers
+// its cached shader declares, 256 when it is not in the cache, 0 (dropped)
+// when the container is not a shader (producer lock held).
+void NoteCaptureRegsLocked(RenderQueue &q, uint32_t object, const uint8_t *header) {
+  const uint32_t size = ShaderContainerSize(header);
+  if (!size) {
+    q.capture_regs.erase(object);
+    return;
+  }
+  const CachedShader *cached = ShaderCache::Find(ShaderCache::HashContainer(header, size));
+  q.capture_regs[object] = cached ? std::max(cached->constant_regs, 1u) : 256u;
+}
+
+void NoteCaptureRegs(uint32_t object, uint32_t container) {
+  auto &q = queue();
+  std::lock_guard lock(q.producer);
+  NoteCaptureRegsLocked(q, object, REX_KERNEL_MEMORY()->TranslateVirtual(container));
+}
+
+void ClearCaptureRegs() {
+  auto &q = queue();
+  std::lock_guard lock(q.producer);
+  q.capture_regs.clear();
+}
+
+// Queues OnShaderCreated behind the draws already queued; false when the
+// renderer is not threaded (the caller registers it directly).
+bool QueueShaderRegistration(uint32_t object, uint32_t container, bool pixel) {
+  if (!Threaded()) {
+    return false;
+  }
+  const uint8_t *header = REX_KERNEL_MEMORY()->TranslateVirtual(container);
+  const uint32_t size = ShaderContainerSize(header);
+  Capture c(CommandKind::kRegisterShader);
+  // The whole container: the game may free or reuse its memory before the
+  // render thread gets to it. 12 bytes (the header) when it is not a shader.
+  c.Copy(container, size ? size : 12);
+  c.command().a[0] = object, c.command().a[1] = container, c.command().a[2] = pixel ? 1 : 0;
+  NoteCaptureRegsLocked(queue(), object, header); // Capture holds the producer lock
+  return true;
 }
 
 } // namespace
@@ -6107,6 +6469,7 @@ void Renderer::Swap(uint32_t device, uint32_t front_buffer) {
   static const bool watching = [] {
     std::thread(WatchForStackDump).detach();
     std::thread(PollDebugFiles).detach();
+    Video::SetPacer(&PaceFrame);
     return true;
   }();
   (void)watching;
@@ -6116,7 +6479,9 @@ void Renderer::Swap(uint32_t device, uint32_t front_buffer) {
   if (pgr4) {
     ApplyTweaks();
   }
-  PaceFrame();
+  // The frame limit is applied at present (Video::SetPacer, render thread):
+  // pacing here, before the frame was recorded, let the recording time
+  // decide when each frame reached the screen.
   if (pgr4) {
     StoreFrameTime();
   }
@@ -6157,6 +6522,7 @@ void Renderer::SetTitle(bool pgr4) {
 // pipelines (keyed by content) are kept for the next title.
 void Renderer::ResetForTitleSwitch() {
   SyncRenderThread();
+  ClearCaptureRegs();
   auto &s = state();
   std::lock_guard lock(s.mutex);
   for (auto &[_, set] : s.stream_sets) {
