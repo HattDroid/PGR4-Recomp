@@ -14,9 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <string_view>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <plume_d3d12.h>
@@ -45,6 +47,9 @@ extern std::unique_ptr<RenderInterface> CreateD3D12Interface();
 
 namespace pgr4::gpu {
 namespace {
+
+// The game window (CreateHostDevice), for the display refresh rate query.
+std::atomic<HWND> g_window{nullptr};
 
 // Two frames in flight: the CPU records N+1 while the GPU runs N.
 constexpr uint32_t kNumFrames = 2;
@@ -631,6 +636,7 @@ bool Video::CreateHostDevice(void *hwnd) {
     REXGPU_ERROR("PGR4 D3D12: no window handle");
     return false;
   }
+  g_window.store(static_cast<HWND>(hwnd), std::memory_order_release);
 
   if (const char *debug = std::getenv("PGR4_D3D12_DEBUG"); debug && *debug == '1') {
     ID3D12Debug *debug_controller = nullptr;
@@ -833,6 +839,71 @@ void Video::FreeTextureSlot(uint32_t slot) {
   if (slot < s.texture_slot_used.size()) {
     s.slots[s.frame].freed_texture_slots.push_back(slot);
   }
+}
+
+namespace {
+
+// The display's refresh rate as Windows sets it, from the display path's
+// exact rational rate (EnumDisplaySettings rounds 59.94 to 59 or 60).
+double QueryRefreshRate(HWND hwnd) {
+  MONITORINFOEXW monitor{};
+  monitor.cbSize = sizeof(monitor);
+  if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+    return 0.0;
+  }
+  UINT32 path_count = 0, mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(),
+                           nullptr) == ERROR_SUCCESS) {
+      for (UINT32 i = 0; i < path_count; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS &&
+            std::wcscmp(source.viewGdiDeviceName, monitor.szDevice) == 0) {
+          const DISPLAYCONFIG_RATIONAL &rate = paths[i].targetInfo.refreshRate;
+          if (rate.Denominator && rate.Numerator) {
+            return double(rate.Numerator) / double(rate.Denominator);
+          }
+        }
+      }
+    }
+  }
+  DEVMODEW mode{};
+  mode.dmSize = sizeof(mode);
+  if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
+    return double(mode.dmDisplayFrequency);
+  }
+  return 0.0;
+}
+
+std::atomic<double> g_refresh_rate{0.0};
+
+void WatchRefreshRate() {
+  double last = 0.0;
+  for (;;) {
+    if (HWND hwnd = g_window.load(std::memory_order_acquire)) {
+      const double hz = QueryRefreshRate(hwnd);
+      if (hz > 0.0 && std::abs(hz - last) > 0.001) {
+        REXGPU_INFO("PGR4 D3D12: display refresh rate {:.3f} Hz", hz);
+        last = hz;
+      }
+      g_refresh_rate.store(hz, std::memory_order_relaxed);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+  }
+}
+
+} // namespace
+
+double Video::DisplayRefreshRate() {
+  static std::once_flag started;
+  std::call_once(started, [] { std::thread(WatchRefreshRate).detach(); });
+  return g_refresh_rate.load(std::memory_order_relaxed);
 }
 
 double Video::DisplayAspect() {

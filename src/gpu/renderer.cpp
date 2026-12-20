@@ -105,8 +105,14 @@ REXCVAR_DEFINE_BOOL(pipeline_cache, false, "PGR4",
                     "Experimental: record the pipelines built to pipeline_cache.bin and build them again at the "
                     "next boot on two background threads, so first-use pipeline compiles stop stuttering");
 
-REXCVAR_DEFINE_INT32(frame_rate_limit, 60, "PGR4",
-                     "Frames per second the game may run at (0: unlimited; the 360 runs PGR4 at 30)");
+REXCVAR_DEFINE_DOUBLE(frame_rate_limit, 60.0, "PGR4",
+                      "Frames per second the game may run at: any value (58 for a 60 Hz variable refresh "
+                      "display, 59.94 for a 59.94 Hz TV), 0 unlimited, -1 match the display (see vrr). The 360 "
+                      "runs PGR4 at 30; above 60 shifting breaks");
+REXCVAR_DEFINE_BOOL(vrr, false, "PGR4",
+                    "Variable refresh display (G-Sync, FreeSync, HDMI VRR): with frame_rate_limit -1, keep the "
+                    "limit a little under the refresh rate (59 at 60 Hz) so the display keeps following the game "
+                    "instead of falling back to vsync");
 REXCVAR_DEFINE_INT32(internal_resolution, 720, "PGR4",
                      "Internal rendering height: 720 (native), 1080, 1440 or 2160; every render target is scaled "
                      "by this over 720");
@@ -5357,6 +5363,30 @@ void ExecResolve(uint32_t device, uint32_t flags, uint32_t source_rect, uint32_t
 // does not drift.
 constexpr auto kPaceTolerance = std::chrono::microseconds(1500);
 
+// frame_rate_limit -1: the limit that suits the display, at most 60 (above
+// it shifting breaks; a 60.4 Hz panel keeps its 60.4).
+// - vrr: a little under the refresh rate (hz - hz^2/3600, the usual
+//   variable refresh cap: 59 at 60 Hz; faster displays stay at 60), so frames never
+//   reach the display's ceiling, where it stops adapting and vsync takes over.
+// - otherwise: the refresh rate divided by the smallest whole number that
+//   brings it to 60 or under (60 at 60 Hz, 59.94 at 59.94, 60 at 120, 48 at
+//   144, 55 at 165), so every frame is shown for the same number of
+//   refreshes. Below 45 that is too slow (75 Hz would give 37.5): 60 then.
+// Unknown refresh rate: 60.
+static double AutoFrameRateLimit() {
+  const double hz = Video::DisplayRefreshRate();
+  if (hz < 20.0) {
+    return 60.0;
+  }
+  if (REXCVAR_GET(vrr)) {
+    return std::min(hz - hz * hz / 3600.0, 60.0);
+  }
+  // The 0.01 slack keeps 60.01 Hz panels at their own rate rather than a
+  // flat 60, which would slowly drift against the display.
+  const double divided = hz / std::ceil(hz / 60.0 - 0.01);
+  return divided >= 45.0 ? divided : std::min(hz, 60.0);
+}
+
 static void PaceFrame() {
   using Clock = std::chrono::steady_clock;
   static Clock::time_point next;
@@ -5372,11 +5402,16 @@ static void PaceFrame() {
     }
     return t;
   }();
-  int32_t limit = REXCVAR_GET(frame_rate_limit);
-  if (pgr4::WalkCameraActive() && (limit <= 0 || limit > 30)) {
-    limit = 30;
+  double limit = REXCVAR_GET(frame_rate_limit);
+  if (limit < 0.0) {
+    limit = AutoFrameRateLimit();
   }
-  if (limit <= 0) {
+  // The garage walk camera breaks above 30 fps: half the limit (29.97 at
+  // 59.94, so frames stay in step with the display), or 30 when unlimited.
+  if (pgr4::WalkCameraActive()) {
+    limit = limit <= 0.0 ? 30.0 : limit / std::ceil(limit / 30.0 - 0.01);
+  }
+  if (limit <= 0.0) {
     next = {};
     return;
   }
